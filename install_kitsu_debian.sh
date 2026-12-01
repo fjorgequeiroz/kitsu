@@ -2729,6 +2729,7 @@ load_backup_config() {
     KEEP_VERSIONS="${KEEP_VERSIONS:-$DEFAULT_KEEP_VERSIONS}"
     BACKUP_REMOTE="${BACKUP_REMOTE:-}"        # rclone remote name, or empty
     BACKUP_REMOTE_PATH="${BACKUP_REMOTE_PATH:-kitsu-backups}"  # path inside the remote
+    KEEP_REMOTE_VERSIONS="${KEEP_REMOTE_VERSIONS:-}"  # complete backups kept on the remote (empty = keep all)
 }
 
 save_backup_config() {
@@ -2738,6 +2739,7 @@ BACKUP_DIR="${BACKUP_DIR}"
 KEEP_VERSIONS="${KEEP_VERSIONS}"
 BACKUP_REMOTE="${BACKUP_REMOTE}"
 BACKUP_REMOTE_PATH="${BACKUP_REMOTE_PATH}"
+KEEP_REMOTE_VERSIONS="${KEEP_REMOTE_VERSIONS:-}"
 EOF
     chmod 600 "$BACKUP_CONFIG_FILE"
 }
@@ -2774,6 +2776,10 @@ run_backup() {
     local date_stamp; date_stamp=$(date '+%Y-%m-%d_%H-%M-%S')
     local backup_path="${BACKUP_DIR}/${date_stamp}"
     mkdir -p "$backup_path"
+    # A run that dies early must not leave an empty folder: empty folders
+    # would count as versions and push good backups out of the rotation.
+    # shellcheck disable=SC2064
+    trap "rmdir --ignore-fail-on-non-empty '$backup_path' 2>/dev/null || true" EXIT
 
     header "Creating Kitsu Backup — ${date_stamp}"
 
@@ -2851,6 +2857,7 @@ REOF
                         "${remote_name}:${BACKUP_REMOTE_PATH}/$(basename "$backup_path")" \
                         --progress 2>/dev/null; then
                     success "Backup uploaded → ${remote_name}:${BACKUP_REMOTE_PATH}/$(basename "$backup_path")"
+                    rotate_remote_backups "$rclone_conf" "${remote_name}:${BACKUP_REMOTE_PATH}"
                 else
                     warn "Remote upload failed — backup is still available locally at ${backup_path}"
                 fi
@@ -2862,9 +2869,34 @@ REOF
     success "Backup complete: ${backup_path}"
 }
 
-rotate_backups() {
+# Keep the newest KEEP_REMOTE_VERSIONS complete backups on the remote. Called
+# only after a successful upload; only folders named like a backup AND holding
+# a manifest.txt are counted or removed. REMOTE_PRUNE_DRY_RUN=1 only lists.
+rotate_remote_backups() {
+    local conf="$1" base="$2" keep="${KEEP_REMOTE_VERSIONS:-}"
+    [[ "$keep" =~ ^[1-9][0-9]*$ ]] || return 0
     local -a versions
-    mapfile -t versions < <(ls -dt "${BACKUP_DIR}"/[0-9][0-9][0-9][0-9]-* 2>/dev/null || true)
+    mapfile -t versions < <(rclone --config "$conf" lsf -R --files-only --max-depth 2 \
+        --include '/*/manifest.txt' "$base" 2>/dev/null \
+        | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}/manifest\.txt$' \
+        | cut -d/ -f1 | sort -r || true)
+    local old
+    for old in "${versions[@]:$keep}"; do
+        if [[ -n "${REMOTE_PRUNE_DRY_RUN:-}" ]]; then
+            echo "would remove remote backup: $old"
+        elif rclone --config "$conf" purge "${base}/${old}" 2>/dev/null; then
+            info "Removed old remote backup: $old"
+        else
+            warn "Could not remove remote backup: $old"
+        fi
+    done
+}
+
+rotate_backups() {
+    # Only complete backups (with a manifest) count as versions.
+    local -a versions
+    mapfile -t versions < <(ls -d "${BACKUP_DIR}"/[0-9][0-9][0-9][0-9]-*/manifest.txt 2>/dev/null \
+        | xargs -r -n1 dirname | sort -r || true)
     if (( ${#versions[@]} > KEEP_VERSIONS )); then
         local to_delete=("${versions[@]:$KEEP_VERSIONS}")
         for old in "${to_delete[@]}"; do
